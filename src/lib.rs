@@ -22,6 +22,7 @@ pub mod color;
 pub use color::Color;
 
 pub mod atlas;
+mod atlas_upload;
 
 mod glyphs;
 
