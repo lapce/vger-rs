@@ -51,6 +51,7 @@ pub struct GlyphCache {
     >,
     svg_infos: HashMap<Vec<u8>, HashMap<(u32, u32), AtlasInfo>>,
     img_infos: HashMap<Vec<u8>, AtlasInfo>,
+    frames_since_clear: u32,
 }
 
 impl GlyphCache {
@@ -63,6 +64,7 @@ impl GlyphCache {
             glyph_infos: HashMap::new(),
             img_infos: HashMap::new(),
             svg_infos: HashMap::new(),
+            frames_since_clear: 0,
         }
     }
 
@@ -162,19 +164,29 @@ impl GlyphCache {
     }
 
     pub fn check_usage(&mut self, device: &wgpu::Device) -> bool {
-        let max_seen = (self.mask_atlas.max_seen as f32 * 2.0)
+        let needed = (self.mask_atlas.max_seen as f32 * 2.0)
             .max(self.color_atlas.max_seen as f32 * 2.0) as u32;
-        if max_seen > self.size {
-            self.size = max_seen;
-            self.mask_atlas.resize(device, self.size, self.size);
-            self.color_atlas.resize(device, self.size, self.size);
-            self.clear();
-            true
-        } else if self.mask_atlas.usage() > 0.7 || self.color_atlas.usage() > 0.7 {
-            self.clear();
-            false
-        } else {
-            false
+        let full = self.mask_atlas.exhausted()
+            || self.color_atlas.exhausted()
+            || self.mask_atlas.usage() > 0.7
+            || self.color_atlas.usage() > 0.7;
+        let limit = device.limits().max_texture_dimension_2d.min(MAX_ATLAS_SIZE);
+        match plan_atlas(self.size, needed, full, self.frames_since_clear, limit) {
+            AtlasPlan::Keep => {
+                self.frames_since_clear = self.frames_since_clear.saturating_add(1);
+                false
+            }
+            AtlasPlan::Clear => {
+                self.clear();
+                false
+            }
+            AtlasPlan::Grow(size) => {
+                self.size = size;
+                self.mask_atlas.resize(device, size, size);
+                self.color_atlas.resize(device, size, size);
+                self.clear();
+                true
+            }
         }
     }
 
@@ -184,5 +196,91 @@ impl GlyphCache {
         self.glyph_infos.clear();
         self.svg_infos.clear();
         self.img_infos.clear();
+        self.frames_since_clear = 0;
+    }
+}
+
+/// Largest atlas edge reached by growth for one frame's glyphs.
+pub(crate) const MAX_ATLAS_SIZE: u32 = 4096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AtlasPlan {
+    Keep,
+    Clear,
+    Grow(u32),
+}
+
+/// Clearing a full atlas evicts glyphs that scrolled away, so scrolling keeps
+/// a bounded footprint. When the only frame drawn since the last clear already
+/// filled the atlas, clearing again would re-rasterize and re-upload every
+/// visible glyph every frame, so the atlas doubles up to `limit`.
+pub(crate) fn plan_atlas(
+    size: u32,
+    needed: u32,
+    full: bool,
+    frames_since_clear: u32,
+    limit: u32,
+) -> AtlasPlan {
+    if needed > size && size < limit {
+        AtlasPlan::Grow(needed.min(limit))
+    } else if !full {
+        AtlasPlan::Keep
+    } else if frames_since_clear == 0 && size < limit {
+        AtlasPlan::Grow(size.saturating_mul(2).min(limit))
+    } else {
+        AtlasPlan::Clear
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LIMIT: u32 = MAX_ATLAS_SIZE;
+
+    #[test]
+    fn keeps_an_atlas_with_room() {
+        assert_eq!(plan_atlas(1024, 64, false, 0, LIMIT), AtlasPlan::Keep);
+        assert_eq!(plan_atlas(1024, 64, false, 900, LIMIT), AtlasPlan::Keep);
+    }
+
+    #[test]
+    fn clears_an_atlas_that_filled_over_several_frames() {
+        assert_eq!(plan_atlas(1024, 64, true, 1, LIMIT), AtlasPlan::Clear);
+        assert_eq!(plan_atlas(1024, 64, true, 10_000, LIMIT), AtlasPlan::Clear);
+    }
+
+    #[test]
+    fn grows_when_one_frame_fills_the_atlas() {
+        assert_eq!(plan_atlas(1024, 64, true, 0, LIMIT), AtlasPlan::Grow(2048));
+        assert_eq!(plan_atlas(2048, 64, true, 0, LIMIT), AtlasPlan::Grow(4096));
+    }
+
+    #[test]
+    fn growth_stops_at_the_ceiling() {
+        assert_eq!(plan_atlas(LIMIT, 64, true, 0, LIMIT), AtlasPlan::Clear);
+        assert_eq!(plan_atlas(3000, 64, true, 0, LIMIT), AtlasPlan::Grow(LIMIT));
+        assert_eq!(plan_atlas(2048, 64, true, 0, 2048), AtlasPlan::Clear);
+    }
+
+    #[test]
+    fn an_oversized_glyph_resizes_the_atlas_within_limit() {
+        assert_eq!(
+            plan_atlas(1024, 1500, false, 7, LIMIT),
+            AtlasPlan::Grow(1500)
+        );
+        assert_eq!(
+            plan_atlas(1024, 8000, false, 7, LIMIT),
+            AtlasPlan::Grow(LIMIT)
+        );
+        assert_eq!(plan_atlas(LIMIT, 8000, false, 7, LIMIT), AtlasPlan::Keep);
+    }
+
+    #[test]
+    fn empty_raster_has_no_pixels_to_place() {
+        assert!(!Atlas::holds_pixels(0, 0));
+        assert!(!Atlas::holds_pixels(0, 12));
+        assert!(!Atlas::holds_pixels(9, 0));
+        assert!(Atlas::holds_pixels(1, 1));
     }
 }

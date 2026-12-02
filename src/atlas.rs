@@ -21,6 +21,7 @@ pub struct Atlas {
     pub atlas_texture: wgpu::Texture,
     area_used: i32,
     did_clear: bool,
+    exhausted: bool,
     content: AtlasContent,
 }
 
@@ -70,6 +71,7 @@ impl Atlas {
             atlas_texture,
             area_used: 0,
             did_clear: false,
+            exhausted: false,
             content,
         }
     }
@@ -111,7 +113,19 @@ impl Atlas {
         device.create_texture(&desc)
     }
 
+    /// Whether a raster of this size has pixels to place in an atlas.
+    pub fn holds_pixels(width: u32, height: u32) -> bool {
+        width > 0 && height > 0
+    }
+
+    pub fn exhausted(&self) -> bool {
+        self.exhausted
+    }
+
     pub fn add_region(&mut self, data: &[u8], width: u32, height: u32) -> Option<Rect> {
+        if !Self::holds_pixels(width, height) {
+            return None;
+        }
         let max_seen = width.max(height);
         if max_seen > self.max_seen {
             self.max_seen = max_seen;
@@ -126,6 +140,7 @@ impl Atlas {
 
             Some(rect)
         } else {
+            self.exhausted = true;
             None
         }
     }
@@ -250,5 +265,6 @@ impl Atlas {
         self.area_used = 0;
         self.new_data.clear();
         self.did_clear = true;
+        self.exhausted = false;
     }
 }
