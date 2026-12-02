@@ -1,5 +1,5 @@
+use crate::atlas_upload;
 use rect_packer::{Packer, Rect};
-use wgpu::util::DeviceExt;
 
 #[derive(Debug)]
 struct ImageData {
@@ -12,6 +12,15 @@ pub enum AtlasContent {
     Color,
 }
 
+impl AtlasContent {
+    fn texel_bytes(&self) -> u32 {
+        match self {
+            AtlasContent::Mask => 1,
+            AtlasContent::Color => 4,
+        }
+    }
+}
+
 pub struct Atlas {
     pub(crate) max_seen: u32,
     width: u32,
@@ -20,7 +29,6 @@ pub struct Atlas {
     new_data: Vec<ImageData>,
     pub atlas_texture: wgpu::Texture,
     area_used: i32,
-    did_clear: bool,
     content: AtlasContent,
 }
 
@@ -69,7 +77,6 @@ impl Atlas {
             new_data: vec![],
             atlas_texture,
             area_used: 0,
-            did_clear: false,
             content,
         }
     }
@@ -130,92 +137,49 @@ impl Atlas {
         }
     }
 
+    /// Records pending texture uploads.
+    ///
+    /// All regions added since the last frame share one staging buffer, each
+    /// inside a zero frame (see [`crate::atlas_upload`]), so neither a clear
+    /// nor a frame full of new glyphs costs a buffer per region or a
+    /// full-texture upload.
     pub fn update(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder) {
-        if self.did_clear {
-            // encoder.clear_texture(&self.atlas_texture, &wgpu::ImageSubresourceRange::default());
-
-            let image_size = wgpu::Extent3d {
-                width: self.width,
-                height: self.height,
-                depth_or_array_layers: 1,
-            };
-
-            let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as i32;
-            let width = (self.width * 4) as i32;
-            let padding = (align - width % align) % align;
-            let padded_width = width + padding;
-            let padded_data = vec![0_u8; (padded_width as u32 * self.height) as usize];
-
-            let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("atlas temp buffer"),
-                contents: &padded_data,
-                usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::MAP_WRITE,
-            });
-
-            encoder.copy_buffer_to_texture(
-                wgpu::TexelCopyBufferInfo {
-                    buffer: &buffer,
-                    layout: wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(padded_width as u32),
-                        rows_per_image: None,
-                    },
-                },
-                wgpu::TexelCopyTextureInfo {
-                    texture: &self.atlas_texture,
-                    mip_level: 0,
-                    aspect: wgpu::TextureAspect::All,
-                    origin: wgpu::Origin3d { x: 0, y: 0, z: 0 },
-                },
-                image_size,
-            );
-
-            self.did_clear = false;
+        if self.new_data.is_empty() {
+            return;
         }
-
-        for data in &self.new_data {
-            // Pad data to wgpu::COPY_BYTES_PER_ROW_ALIGNMENT
-            let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as i32;
-            let pixels = match self.content {
-                AtlasContent::Mask => 1,
-                AtlasContent::Color => 4,
-            };
-            let width = data.rect.width * pixels;
-            let padding = (align - width % align) % align;
-            let padded_width = width + padding;
-            let mut padded_data = Vec::with_capacity((padded_width * data.rect.height) as usize);
-
-            let mut i = 0;
-            for _ in 0..data.rect.height {
-                for _ in 0..width {
-                    padded_data.push(data.data[i]);
-                    i += 1;
-                }
-                while (padded_data.len() % wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize) != 0 {
-                    padded_data.push(0);
-                }
+        let texel_bytes = self.content.texel_bytes();
+        let regions: Vec<_> = self
+            .new_data
+            .iter()
+            .map(|d| {
+                let r = d.rect;
+                (r.x as u32, r.y as u32, r.width as u32, r.height as u32)
+            })
+            .collect();
+        let plan = atlas_upload::plan(&regions, texel_bytes, self.width);
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("atlas staging buffer"),
+            size: plan.size,
+            usage: wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: true,
+        });
+        {
+            let mut staging = buffer.slice(..).get_mapped_range_mut();
+            let mut view = staging.slice(..);
+            for (data, place) in self.new_data.iter().zip(&plan.placements) {
+                atlas_upload::write_with(&plan, place, texel_bytes, &data.data, |at, src| {
+                    view.slice(at..at + src.len()).copy_from_slice(src);
+                });
             }
-
-            assert!(padded_data.len() == (padded_width * data.rect.height) as usize);
-
-            let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("atlas temp buffer"),
-                contents: &padded_data,
-                usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::MAP_WRITE,
-            });
-
-            let image_size = wgpu::Extent3d {
-                width: data.rect.width as u32,
-                height: data.rect.height as u32,
-                depth_or_array_layers: 1,
-            };
-
+        }
+        buffer.unmap();
+        for place in &plan.placements {
             encoder.copy_buffer_to_texture(
                 wgpu::TexelCopyBufferInfo {
                     buffer: &buffer,
                     layout: wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(padded_width as u32),
+                        offset: place.offset,
+                        bytes_per_row: Some(plan.bytes_per_row),
                         rows_per_image: None,
                     },
                 },
@@ -224,12 +188,16 @@ impl Atlas {
                     mip_level: 0,
                     aspect: wgpu::TextureAspect::All,
                     origin: wgpu::Origin3d {
-                        x: data.rect.x as u32,
-                        y: data.rect.y as u32,
+                        x: place.origin.0,
+                        y: place.origin.1,
                         z: 0,
                     },
                 },
-                image_size,
+                wgpu::Extent3d {
+                    width: place.extent.0,
+                    height: place.extent.1,
+                    depth_or_array_layers: 1,
+                },
             );
         }
 
@@ -249,6 +217,5 @@ impl Atlas {
         self.packer = Packer::new(Atlas::get_packer_config(self.width, self.height));
         self.area_used = 0;
         self.new_data.clear();
-        self.did_clear = true;
     }
 }
